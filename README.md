@@ -6,7 +6,7 @@ Three-module ML system for French motor insurance built on the freMTPL2 dataset 
 - **Module 2 — Fraud Detection**: *Is this filed claim suspicious?* Applied at claim triage to prioritise investigator workload.
 - **Module 3 — Process Analytics**: *How much will this claim cost?* Drives reserve estimation and pure premium pricing.
 
-CatBoost achieves **ROC-AUC 0.709 and ECE 0.0005** on the held-out test set after Beta calibration; the severity model reduces MAE by **31% against a Gamma GLM baseline**; the fraud model delivers **€322,800 in estimated cost savings** vs. a flag-nothing baseline.
+CatBoost achieves **ROC-AUC 0.708 and ECE 0.0005** on the held-out test set after Beta calibration (raw scores: ECE 0.384). The fraud model delivers **€322,800 in estimated cost savings** vs. a flag-nothing baseline, measured on proxy labels. Claim severity is close to unpredictable from these features: no model beats a constant median on MAE.
 
 ---
 
@@ -24,7 +24,7 @@ CatBoost achieves **ROC-AUC 0.709 and ECE 0.0005** on the held-out test set afte
 | **CatBoost + Beta** | **0.708** | **0.415** | **0.046** | **0.0005** |
 | CatBoost + Venn-ABERS | 0.662 | 0.325 | 0.047 | 0.001 |
 
-*Held-out test set (67,802 policies). Beta and Isotonic calibration preserve AUC because they are monotone transformations of the raw scores — ranking order is unchanged, only probabilities are corrected. Venn-ABERS is not monotone (it interpolates between two isotonic fits), so it improves calibration but at a −0.047 AUC cost. Cohen's κ is omitted for calibrated models: at a 5% base rate, calibrated probabilities are almost never above the default 0.5 decision threshold, so κ at that threshold is not a meaningful comparison.*
+*Test set of notebook 02 (135,603 policies). The uncalibrated CatBoost uses this set for early stopping, so its 0.709 is slightly optimistic. The calibrated versions do not. Beta and Isotonic calibration preserve AUC because they are monotone transformations of the raw scores — ranking order is unchanged, only probabilities are corrected. Venn-ABERS is not monotone (it interpolates between two isotonic fits), so it improves calibration but at a −0.047 AUC cost. Cohen's κ is omitted for calibrated models: at a 5% base rate, calibrated probabilities are almost never above the default 0.5 decision threshold, so κ at that threshold is not a meaningful comparison.*
 
 ### Module 2 — Fraud Detection
 
@@ -41,8 +41,12 @@ CatBoost achieves **ROC-AUC 0.709 and ECE 0.0005** on the held-out test set afte
 
 | Model | MAE ↓ | RMSE ↓ | Notes |
 |---|---|---|---|
-| Gamma GLM | €1,915 | €7,926 | log-link, distribution-based |
-| **CatBoost (log1p target)** | **€1,321** | **€7,977** | **31% MAE improvement** |
+| Constant (training median) | **€1,281** | €11,895 | no features; predicts 59% of total cost |
+| Gamma GLM | €1,910 | **€11,843** | log-link, distribution-based |
+| CatBoost (RMSE, notebook 04) | €1,958 | €11,875 | stops after 3 trees |
+| CatBoost (log1p target, Streamlit demo) | €1,339 | €11,905 | predicts 49% of total cost |
+
+*Test set: 4,989 claims. The log1p model has a 30% lower MAE than the GLM, but only because it predicts the typical claim. The constant median does better still. Both leave out the large claims that drive total cost, so MAE alone is the wrong basis for pricing.*
 
 ---
 
@@ -107,14 +111,24 @@ Joined on `IDpol` to produce a single analytical dataset.
 
 **Data split:**
 
-| Set | Share | Policies | Claim rate | Purpose |
-|---|---|---|---|---|
-| Train | 60% | 407,010 | 5.02% | Model fitting |
-| Early-stop | 20% | 101,600 | 5.02% | CatBoost early stopping only |
-| Calibrate | 10% | 101,601 | 5.02% | Calibration fitting — never seen during training |
-| Test | 10% | 67,802 | 5.02% | Final evaluation — untouched until reporting |
+The metrics in this README come from the notebooks:
 
-The 4-way split is a deliberate rigidity: each stage gets its own exclusive data so that no information leaks between training, early stopping, calibration, and evaluation.
+| Set (notebook 02) | Share | Policies | Purpose |
+|---|---|---|---|
+| Train | 64% | 433,928 | Model fitting |
+| Holdout | 16% | 108,482 | Early stopping and calibration of the calibrated models |
+| Test | 20% | 135,603 | Final evaluation, and early stopping of the uncalibrated CatBoost |
+
+The Streamlit demo uses a stricter 4-way split, in which each stage has its own data:
+
+| Set (`streamlit_app.py`) | Share | Policies | Purpose |
+|---|---|---|---|
+| Train | 60% | 407,010 | Model fitting |
+| Early-stop | 15% | 101,600 | CatBoost early stopping only |
+| Calibrate | 15% | 101,601 | Calibration fitting |
+| Test | 10% | 67,802 | Not used for fitting |
+
+Every set has a claim rate of 5.02%. The fraud, severity and frequency models use an 80/20 split with early stopping on the test set, so their scores are slightly optimistic.
 
 ---
 
@@ -213,9 +227,9 @@ Beta is selected as the production calibrator: it achieves the lowest ECE (0.000
 **Straight-Through Processing (STP) routing** at claim filing, using calibrated probability:
 
 ```
-p < 0.10  →  auto-settle    (92.6% of claims; claim rate 4.1%)
-0.10–0.40 →  review          (7.3% of claims;  claim rate 16.8%)
-p ≥ 0.40  →  investigate     (0.1% of claims;  claim rate 35.5%)
+p < 0.10  →  auto-settle    (92.6% of policies; claim rate 4.1%)
+0.10–0.40 →  review          (7.3% of policies;  claim rate 16.8%)
+p ≥ 0.40  →  investigate     (0.1% of policies;  claim rate 35.5%)
 ```
 
 The thresholds are not calibrated to a cost objective here — they are illustrative decision bands showing how a monotonically increasing claim rate across lanes confirms the model's discriminative power at routing time.
@@ -258,7 +272,7 @@ A missed fraudulent claim costs 33× more than a false alert. The decision thres
 
 ![Reserve Bands](reports/figures/04_reserve_bands.png)
 
-**Severity modelling** — CatBoost trained on `log1p(AvgSeverity)`, predictions back-transformed with `expm1()`. The EDA shows severity is heavily right-skewed: the top 5% of claims dominate raw RMSE, biasing a model trained on raw amounts toward fitting outliers at the expense of the other 95%. Fitting on `log1p` is equivalent to minimising RMSLE — MAE-like on the log scale, robust to outliers — and reduces MAE by 31% vs. a Gamma GLM (€1,321 vs. €1,915).
+**Severity modelling** — CatBoost trained on `log1p(AvgSeverity)`, predictions back-transformed with `expm1()`. The EDA shows severity is heavily right-skewed: the top 5% of claims dominate raw RMSE, biasing a model trained on raw amounts toward fitting outliers at the expense of the other 95%. Fitting on `log1p` is equivalent to minimising RMSLE — MAE-like on the log scale, robust to outliers. The cost is a strong downward bias: the back-transformed predictions add up to only 49% of the actual claim cost, and a constant median has a lower MAE (€1,281 vs. €1,339). The Streamlit demo uses this model, so its expected loss is too low for pricing.
 
 **Reserve estimation** — Three quantile models fitted simultaneously using CatBoost's native loss [[7]](#references):
 
@@ -268,7 +282,7 @@ CatBoostRegressor(loss_function="Quantile:alpha=0.95")  # P95 stressed reserve
 
 P50 = best estimate · P75 = prudent reserve · P95 = stressed reserve (Solvency II context).
 
-**Actuarial lift** — The Lorenz curve plots cumulative claims vs. cumulative exposure sorted by predicted frequency. The Gini coefficient (`2 × AUC − 1`) [[8]](#references) is the standard actuarial measure; CatBoost outperforms the Poisson GLM baseline across the full curve.
+**Actuarial lift** — The Lorenz curve plots cumulative claims vs. cumulative exposure sorted by predicted frequency. The Gini coefficient (`2 × AUC − 1`) [[8]](#references) is the standard actuarial measure. Neither frequency model ranks policies well: the Gini is 0.06 for CatBoost and −0.08 for the Poisson GLM. Predicted loss cost is 1.59 times the actual (€266 vs. €167 per policy).
 
 ---
 
@@ -310,7 +324,7 @@ A real deployment would use an actual policy inception date rather than IDpol as
 
 ## Business Recommendations
 
-1. **Route filed claims through STP tiers at time of filing** — The classification model assigns calibrated probabilities at claim filing. 92.6% of claims fall in the auto-settle lane (claim rate 4.1%); routing these to instant payout eliminates adjuster cost for the clear-majority low-risk tranche while concentrating human review on the 7.4% of claims that actually need it.
+1. **Route filed claims through STP tiers at time of filing** — The classification model predicts whether a policy will have a claim, and 92.6% of test policies fall in the low-probability lane (claim rate 4.1%). Using this score to settle filed claims is an illustration. Production routing would need a model trained on claim outcomes.
 
 2. **Prioritise BonusMalus in pricing segmentation** — BonusMalus is the dominant predictor in both the classification and fraud models. Premium structures that do not sufficiently differentiate policyholders with BM > 100 are systematically underpricing a demonstrably higher-risk segment.
 
@@ -337,11 +351,11 @@ CatBoost raw scores are not logistically distributed — the empirical score dis
 **Why does Beta calibration preserve AUC but Venn-ABERS does not?**
 Beta, Sigmoid, and Isotonic calibration are all monotone transformations of the raw score: they map each raw value to a new probability value in a way that strictly preserves the ordering of predictions. Because AUC only depends on the ranking of predictions (not their absolute values), AUC is unchanged after monotone calibration. Venn-ABERS [[2]](#references) fits two isotonic regressions — one for the class-0 hypothesis, one for class-1 — and returns their midpoint. This averaging step is not monotone: two predictions that were ordered one way by the raw model can be reordered by Venn-ABERS. The result is strong theoretical calibration guarantees (finite-sample validity from the Conformal Prediction framework [[10]](#references)) but a −0.047 AUC regression that makes it unsuitable where discriminative ranking matters.
 
-**Why a strict 4-way split instead of cross-validated calibration?**
-`CalibratedClassifierCV` with k-fold CV uses the same data for hyperparameter search, early stopping, and calibration, making each stage's data budget implicit and producing subtle information leakage into the calibration layer. The 4-way split enforces complete separation: the calibration set has zero prior exposure to the model — ensuring the ECE reported on the test set reflects true out-of-sample generalisation rather than in-sample fit.
+**Why a 4-way split in the demo instead of cross-validated calibration?**
+`CalibratedClassifierCV` with k-fold CV uses the same data for hyperparameter search, early stopping, and calibration, making each stage's data budget implicit and producing subtle information leakage into the calibration layer. The 4-way split in `streamlit_app.py` enforces complete separation: the calibration set has zero prior exposure to the model. Notebook 02 shares one holdout between early stopping and calibration, and its ECE is measured on test data that the calibrated models have not seen.
 
 **Why log1p(AvgSeverity) as the CatBoost target?**
-Severity is heavily right-skewed: the top 5% of claims dominate raw RMSE, biasing a model trained on raw amounts to fit outliers at the cost of the other 95%. Fitting on `log1p(AvgSeverity)` and back-transforming with `expm1()` is equivalent to minimising RMSLE — MAE-like on the log scale, robust to outliers — which reduces MAE by 31% vs. a Gamma GLM.
+Severity is heavily right-skewed: the top 5% of claims dominate raw RMSE, biasing a model trained on raw amounts to fit outliers at the cost of the other 95%. Fitting on `log1p(AvgSeverity)` and back-transforming with `expm1()` is equivalent to minimising RMSLE — MAE-like on the log scale, robust to outliers. It targets the typical claim, not the mean, so pricing would need a bias correction (for example Duan smearing) or a mean-targeting loss.
 
 **Why two-part model (freq × sev) instead of Tweedie?**
 Claim counts (Poisson) and claim amounts (Gamma) have fundamentally different data-generating processes and benefit from separate feature sets and loss functions. A Tweedie compound model conflates the two, sacrificing flexibility in each component. The two-part approach [[12]](#references) is the standard actuarial practice and consistently outperforms Tweedie on benchmarks with sufficient data.
