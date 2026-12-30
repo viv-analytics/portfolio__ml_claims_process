@@ -45,3 +45,6 @@ catboost_info/
 # Generated notebook exports
 README.html
 README_files/
+
+# Out-of-fold predictions, rebuilt by notebook 02
+reports/results/*.npy
