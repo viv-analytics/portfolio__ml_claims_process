@@ -102,7 +102,7 @@ The conformal limit repairs the quantile model. It is hardly better than one con
 Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). The data is downloaded once from OpenML.
 
 ```bash
-uv sync --all-groups --all-extras
+uv sync --all-extras
 uv run pytest
 uv run python -m claims.run_challenger    # optional neural network, about 15 minutes
 uv run jupyter lab                        # notebooks 01 to 04, in this order

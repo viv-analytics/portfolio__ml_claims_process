@@ -36,9 +36,6 @@ reports/figures/*.html
 .idea/
 .claude/
 
-# uv
-uv.lock
-
 # CatBoost training logs
 catboost_info/
 
