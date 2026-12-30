@@ -1,130 +1,88 @@
-"""Data loading and preprocessing for the French Motor TPL dataset (freMTPL2).
+"""Load freMTPL2, repair its claim labels, and build cross-validation folds.
 
-The dataset covers 678k motor third-party liability policies and is loaded
-directly from OpenML via scikit-learn — no manual download required.
+Two tables describe the same portfolio. `freq` has one row per policy with a
+claim count. `sev` has one row per claim with its amount. They do not agree:
+9'116 policies have a claim count but no claim amount. Nearly all of them sit in
+one block at the start of the file where every policy has a claim.
 """
 
-from __future__ import annotations
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.datasets import fetch_openml
-from sklearn.model_selection import train_test_split
+
+URL = "https://data.openml.org/datasets/0004/{id}/dataset_{id}.pq"
+CACHE = Path(__file__).resolve().parents[2] / "data" / "raw"
+
+NUMERIC = ["VehPower", "VehAge", "DrivAge", "BonusMalus", "LogDensity"]
+CATEGORICAL = ["VehBrand", "VehGas", "Region"]
+FEATURES = NUMERIC + CATEGORICAL
+N_FOLDS = 5
+SEED = 42
 
 
-# ---------------------------------------------------------------------------
-# Loaders
-# ---------------------------------------------------------------------------
+def load_tables(folder: Path = CACHE) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Policies (`freq`) and single claims (`sev`) from OpenML, cached on disk."""
+    folder.mkdir(parents=True, exist_ok=True)
+    tables = []
+    for data_id in (41214, 41215):
+        file = folder / f"{data_id}.parquet"
+        if not file.exists():
+            pd.read_parquet(URL.format(id=data_id)).to_parquet(file)
+        tables.append(pd.read_parquet(file))
+    freq, sev = tables
+    return freq.astype({"IDpol": int}), sev.astype({"IDpol": int})
 
-def load_fremtpl2(as_frame: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Load freMTPL2 frequency and severity tables from OpenML.
 
-    Returns
-    -------
-    freq : DataFrame  — one row per policy (678k rows, 12 columns)
-    sev  : DataFrame  — one row per individual claim (26k rows, 2 columns)
+def leading_claim_block(freq: pd.DataFrame) -> int:
+    """Length of the run of policies with a claim at the start of the file.
+
+    In a portfolio where 4% of policies have a claim, a run of more than a few
+    is not chance. The published file starts with 9'387 in a row.
     """
-    freq = fetch_openml(data_id=41214, as_frame=as_frame, parser="auto").frame
-    sev = fetch_openml(data_id=41215, as_frame=as_frame, parser="auto").frame
-    return freq, sev
+    no_claim = freq.sort_values("IDpol")["ClaimNb"].to_numpy() == 0
+    return int(np.argmax(no_claim)) if no_claim.any() else len(freq)
 
 
-def build_claims_dataset(freq: pd.DataFrame, sev: pd.DataFrame) -> pd.DataFrame:
-    """Join frequency and severity tables and engineer core targets.
+def build_policies(freq: pd.DataFrame, sev: pd.DataFrame) -> pd.DataFrame:
+    """One row per policy with repaired labels.
 
-    Targets created
-    ---------------
-    HasClaim        : int   — binary, did any claim occur? (classification)
-    ClaimFrequency  : float — ClaimNb / Exposure (Poisson target)
-    AvgSeverity     : float — mean claim amount per policy (NaN when no claim)
-    PurePremium     : float — TotalClaimAmount / Exposure (loss cost)
+    ClaimNb        published count, kept for comparison only
+    Claims         number of claims that have an amount
+    Amount         sum of these amounts
+    in_block       policy belongs to the leading block, excluded from modelling
     """
-    # Aggregate claim amounts per policy
-    sev_agg = (
-        sev.groupby("IDpol")["ClaimAmount"]
-        .agg(TotalClaimAmount="sum", NumClaims="count")
-        .reset_index()
-    )
-
-    df = freq.merge(sev_agg, on="IDpol", how="left")
-    df["TotalClaimAmount"] = df["TotalClaimAmount"].fillna(0.0)
-    df["NumClaims"] = df["NumClaims"].fillna(0).astype(int)
-
-    # Cast core columns
-    df["ClaimNb"] = pd.to_numeric(df["ClaimNb"], errors="coerce").fillna(0).astype(int)
-    df["Exposure"] = pd.to_numeric(df["Exposure"], errors="coerce").clip(lower=1e-6)
-
-    # Targets
-    df["HasClaim"] = (df["ClaimNb"] > 0).astype(int)
-    df["ClaimFrequency"] = df["ClaimNb"] / df["Exposure"]
-    df["AvgSeverity"] = np.where(
-        df["ClaimNb"] > 0, df["TotalClaimAmount"] / df["ClaimNb"], np.nan
-    )
-    df["PurePremium"] = df["TotalClaimAmount"] / df["Exposure"]
-
+    df = freq.sort_values("IDpol").reset_index(drop=True)
+    per_policy = sev.groupby("IDpol")["ClaimAmount"].agg(["size", "sum"])
+    df["Claims"] = df["IDpol"].map(per_policy["size"]).fillna(0).astype(int)
+    df["Amount"] = df["IDpol"].map(per_policy["sum"]).fillna(0.0)
+    df["in_block"] = np.arange(len(df)) < leading_claim_block(df)
+    df["Exposure"] = df["Exposure"].clip(upper=1.0)  # a policy year has at most one year
+    df["LogDensity"] = np.log(df["Density"].astype(float))
+    df[NUMERIC] = df[NUMERIC].astype(float)
+    df[CATEGORICAL] = df[CATEGORICAL].astype(str).astype("category")
     return df
 
 
-# ---------------------------------------------------------------------------
-# Splits
-# ---------------------------------------------------------------------------
-
-def split_dataset(
-    df: pd.DataFrame,
-    target: str,
-    test_size: float = 0.2,
-    random_state: int = 42,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Stratified train/test split (stratify on target for classification)."""
-    stratify = df[target] if df[target].nunique() <= 10 else None
-    train, test = train_test_split(
-        df, test_size=test_size, random_state=random_state, stratify=stratify
-    )
-    return train.reset_index(drop=True), test.reset_index(drop=True)
+def clean(policies: pd.DataFrame) -> pd.DataFrame:
+    """Policies outside the block, with fold numbers."""
+    df = policies[~policies["in_block"]].reset_index(drop=True)
+    df["fold"] = profile_folds(df)
+    return df
 
 
-def claims_only(df: pd.DataFrame) -> pd.DataFrame:
-    """Return subset of policies that generated at least one claim."""
-    return df[df["HasClaim"] == 1].reset_index(drop=True)
+def profile_folds(df: pd.DataFrame, n_folds: int = N_FOLDS, seed: int = SEED) -> np.ndarray:
+    """Random folds that keep policies with identical features together.
 
-
-def temporal_split(
-    df: pd.DataFrame,
-    n_folds: int = 3,
-    id_col: str = "IDpol",
-) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Time-aware cross-validation using IDpol as a temporal proxy.
-
-    Lower policy IDs correspond to earlier policies (earlier enrollment),
-    making IDpol a reasonable surrogate for time when no date column exists.
-
-    Parameters
-    ----------
-    df      : full dataset (must contain *id_col*)
-    n_folds : number of walk-forward folds (≥ 2)
-    id_col  : column used as time proxy (sorted ascending)
-
-    Returns
-    -------
-    list of (train_idx, test_idx) tuples — positional indices for df.iloc[]
-    Each successive fold extends the training window by one block.
+    Many rows look like the same policy in different periods. Splitting them
+    would let a flexible model recognise a policy.
     """
-    if n_folds < 2:
-        raise ValueError(f"n_folds must be >= 2, got {n_folds}")
+    profile = df.groupby(FEATURES, observed=True, sort=False).ngroup().to_numpy()
+    fold_of_profile = np.random.default_rng(seed).integers(0, n_folds, profile.max() + 1)
+    return fold_of_profile[profile]
 
-    sorted_df = df.sort_values(id_col).reset_index(drop=True)
-    n = len(sorted_df)
-    n_blocks = n_folds + 1
-    block_size = n // n_blocks
 
-    # Build positional blocks; last block absorbs remainder
-    blocks = [list(range(i * block_size, (i + 1) * block_size)) for i in range(n_blocks - 1)]
-    blocks.append(list(range((n_blocks - 1) * block_size, n)))
-
-    folds = []
-    for k in range(n_folds):
-        train_idx = np.concatenate([blocks[i] for i in range(k + 1)])
-        test_idx = np.array(blocks[k + 1])
-        folds.append((train_idx, test_idx))
-
-    return folds
+def claims_table(policies: pd.DataFrame, sev: pd.DataFrame) -> pd.DataFrame:
+    """One row per claim of the given policies, with the policy features and fold."""
+    columns = ["IDpol", *FEATURES, *[c for c in ("fold",) if c in policies]]
+    return sev.merge(policies[columns], on="IDpol", how="inner").reset_index(drop=True)
