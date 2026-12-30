@@ -13,12 +13,16 @@ dependencies = [
     "scipy>=1.13",
     "matplotlib>=3.9",
     "pyconformal>=0.2,<0.3",
+    "jupyter>=1.1",
+    "ipykernel>=6.29",
 ]
 
 [project.optional-dependencies]
-notebooks = ["jupyter>=1.1", "ipykernel>=6.29"]
 app = ["streamlit>=1.40"]
 challenger = ["torch>=2.4"]
+
+[dependency-groups]
+dev = ["ruff>=0.9", "pytest>=8.2"]
 
 [build-system]
 requires = ["hatchling"]
@@ -28,15 +32,14 @@ build-backend = "hatchling.build"
 packages = ["src/claims"]
 
 [tool.ruff]
-line-length = 130
+src = ["src"]
 target-version = "py312"
+line-length = 130
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]
+ignore = ["E501"]  # line length is left to the formatter
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-
-[dependency-groups]
-dev = ["ruff>=0.9", "pytest>=8.2"]

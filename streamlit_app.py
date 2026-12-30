@@ -1,7 +1,7 @@
 """Demo: expected claims, claim cost and pure premium of one motor policy.
 
-    pip install -e ".[app]"
-    streamlit run streamlit_app.py
+    uv sync --extra app
+    uv run streamlit run streamlit_app.py
 """
 
 import sys
